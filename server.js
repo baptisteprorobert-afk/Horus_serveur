@@ -67,7 +67,7 @@ function safeEq(a, b){
 async function initDb(pool){
   await pool.query("CREATE TABLE IF NOT EXISTS users (id SERIAL PRIMARY KEY, email TEXT UNIQUE NOT NULL, pass TEXT NOT NULL, created_at TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'praticien', active BOOLEAN NOT NULL DEFAULT true, token_ver INTEGER NOT NULL DEFAULT 0, last_login TEXT, last_seen TEXT)");
   // Mise à niveau depuis la première version du serveur (comptes sans rôle) : on ajoute les colonnes manquantes.
-  const cols = [["role", "TEXT NOT NULL DEFAULT 'praticien'"], ["active", "BOOLEAN NOT NULL DEFAULT true"], ["token_ver", "INTEGER NOT NULL DEFAULT 0"], ["last_login", "TEXT"], ["last_seen", "TEXT"]];
+  const cols = [["display_name", "TEXT"], ["role", "TEXT NOT NULL DEFAULT 'praticien'"], ["active", "BOOLEAN NOT NULL DEFAULT true"], ["token_ver", "INTEGER NOT NULL DEFAULT 0"], ["last_login", "TEXT"], ["last_seen", "TEXT"]];
   for(const c of cols){ try{ await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS " + c[0] + " " + c[1]); }catch(e){ /* déjà présente */ } }
   // Accès athlète (ajout) : un compte athlète est rattaché à un praticien (owner_id) et à une seule fiche patient (patient_id).
   for(const c of [["owner_id", "INTEGER"], ["patient_id", "TEXT"]]){ try{ await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS " + c[0] + " " + c[1]); }catch(e){ /* déjà présente */ } }
@@ -270,7 +270,16 @@ function createApp(pool, cfg){
     if(!me){ fail(req, res, 401, "non_connecte", "Connexion requise."); return; }
 
     const isAth = me.role === "athlete";
-    if(path === "/api/me" && req.method === "GET"){ send(req, res, 200, isAth ? { email: me.email, role: me.role, patient: me.patient } : { email: me.email, role: me.role }); return; }
+    if(path === "/api/me" && req.method === "GET"){
+      const dn = isAth ? "" : String(((await pool.query("SELECT display_name FROM users WHERE id = $1", [uid])).rows[0] || {}).display_name || "");
+      send(req, res, 200, isAth ? { email: me.email, role: me.role, patient: me.patient } : { email: me.email, role: me.role, name: dn }); return;
+    }
+    if(path === "/api/profile" && req.method === "POST"){
+      if(isAth){ fail(req, res, 403, "reserve_praticien", "Réservé au praticien."); return; }
+      const b = await readBody(req), nm = String(b.name || "").replace(/\s+/g, " ").trim().slice(0, 40);
+      await pool.query("UPDATE users SET display_name = $1 WHERE id = $2", [nm || null, uid]);
+      send(req, res, 200, { ok: true, name: nm }); return;
+    }
     if(path === "/api/password" && req.method === "POST"){
       const b = await readBody(req);
       const r = await pool.query("SELECT pass, token_ver FROM users WHERE id = $1", [uid]);
@@ -303,6 +312,12 @@ function createApp(pool, cfg){
         const o = {}; rows.rows.forEach(function(r){ o[r.p] = Number(r.n); });
         send(req, res, 200, { unread: o }); return;
       }
+      if(path === "/api/msg/threads" && req.method === "GET" && !isAth){
+        const lm = await pool.query("SELECT DISTINCT ON (patient_id) patient_id AS p, side, text, kind, at FROM msgs WHERE owner_id = $1 ORDER BY patient_id, id DESC", [owner]);
+        const un = await pool.query("SELECT m.patient_id AS p, COUNT(*) AS n FROM msgs m LEFT JOIN msg_read r ON r.owner_id = m.owner_id AND r.patient_id = m.patient_id AND r.side = 'k' WHERE m.owner_id = $1 AND m.side = 'a' AND (r.at IS NULL OR m.at > r.at) GROUP BY m.patient_id", [owner]);
+        const t = {}; lm.rows.forEach(function(r){ t[r.p] = { text: r.text, kind: r.kind, at: r.at, from: r.side, unread: 0 }; }); un.rows.forEach(function(r){ if(t[r.p]) t[r.p].unread = Number(r.n); });
+        send(req, res, 200, { threads: t }); return;
+      }
       if(!owner || !ID_RE.test(pid || "")){ fail(req, res, 400, "patient_invalide", "Fiche patient invalide."); return; }
       if(!isAth){
         const pd = await pool.query("SELECT 1 FROM docs WHERE user_id = $1 AND c = 'patients' AND id = $2 AND deleted = false", [owner, pid]);
@@ -315,7 +330,8 @@ function createApp(pool, cfg){
           : await pool.query("SELECT * FROM (SELECT id, side, name, text, kind, payload, at FROM msgs WHERE owner_id = $1 AND patient_id = $2 ORDER BY id DESC LIMIT 100) t ORDER BY id ASC", [owner, pid]);
         const other = await pool.query("SELECT at FROM msg_read WHERE owner_id = $1 AND patient_id = $2 AND side = $3", [owner, pid, isAth ? "k" : "a"]);
         const sn = await pool.query("SELECT day, at, name FROM msg_seen WHERE owner_id = $1 AND patient_id = $2 ORDER BY day DESC LIMIT 120", [owner, pid]);
-        send(req, res, 200, { me: side, msgs: r.rows.map(function(m){ let p = null; try{ p = m.payload ? JSON.parse(m.payload) : null; }catch(e){} return { id: m.id, from: m.side, name: m.name || "", text: m.text, kind: m.kind, payload: p, at: m.at }; }), readOther: other.rows[0] ? other.rows[0].at : "", seen: sn.rows.map(function(x){ return { day: x.day, at: x.at, name: x.name || "" }; }) }); return;
+        const own = isAth ? await pool.query("SELECT display_name, email FROM users WHERE id = $1", [owner]) : { rows: [] };
+        send(req, res, 200, { me: side, peerName: own.rows[0] ? (own.rows[0].display_name || "") : "", msgs: r.rows.map(function(m){ let p = null; try{ p = m.payload ? JSON.parse(m.payload) : null; }catch(e){} return { id: m.id, from: m.side, name: m.name || "", text: m.text, kind: m.kind, payload: p, at: m.at }; }), readOther: other.rows[0] ? other.rows[0].at : "", seen: sn.rows.map(function(x){ return { day: x.day, at: x.at, name: x.name || "" }; }) }); return;
       }
       if(path === "/api/msg" && req.method === "POST"){
         const b = await body(), kind = ["text", "rdv", "exo"].indexOf(b.kind) !== -1 ? b.kind : "text";
@@ -350,11 +366,13 @@ function createApp(pool, cfg){
     if(path.startsWith("/api/pm")){
       if(isAth){ fail(req, res, 403, "reserve_praticien", "Réservé au praticien."); return; }
       if(path === "/api/pm/list" && req.method === "GET"){
-        const us = await pool.query("SELECT id, email FROM users WHERE role <> 'athlete' AND active = true AND id <> $1 ORDER BY email", [uid]);
+        const us = await pool.query("SELECT id, email, display_name FROM users WHERE role <> 'athlete' AND active = true AND id <> $1 ORDER BY COALESCE(NULLIF(display_name, ''), email)", [uid]);
+        const lm = await pool.query("SELECT DISTINCT ON (CASE WHEN from_id = $1 THEN to_id ELSE from_id END) CASE WHEN from_id = $1 THEN to_id ELSE from_id END AS p, from_id, text, kind, at FROM pmsgs WHERE from_id = $1 OR to_id = $1 ORDER BY CASE WHEN from_id = $1 THEN to_id ELSE from_id END, id DESC", [uid]);
+        const lmx = {}; lm.rows.forEach(function(r){ lmx[r.p] = { text: r.text, kind: r.kind, from: r.from_id === uid ? "me" : "peer" }; });
         const un = await pool.query("SELECT m.from_id AS f, COUNT(*) AS n, MAX(m.at) AS last FROM pmsgs m LEFT JOIN pm_read r ON r.user_id = m.to_id AND r.peer_id = m.from_id WHERE m.to_id = $1 AND (r.at IS NULL OR m.at > r.at) GROUP BY m.from_id", [uid]);
         const lt = await pool.query("SELECT CASE WHEN from_id = $1 THEN to_id ELSE from_id END AS p, MAX(at) AS last FROM pmsgs WHERE from_id = $1 OR to_id = $1 GROUP BY 1", [uid]);
         const u = {}, l = {}; un.rows.forEach(function(r){ u[r.f] = Number(r.n); }); lt.rows.forEach(function(r){ l[r.p] = r.last; });
-        send(req, res, 200, { contacts: us.rows.map(function(x){ return { id: x.id, email: x.email, unread: u[x.id] || 0, last: l[x.id] || "" }; }) }); return;
+        send(req, res, 200, { contacts: us.rows.map(function(x){ const m = lmx[x.id] || {}; return { id: x.id, email: x.email, name: x.display_name || "", unread: u[x.id] || 0, last: l[x.id] || "", lastText: m.text || "", lastKind: m.kind || "", lastFrom: m.from || "" }; }) }); return;
       }
       if(path === "/api/pm/unread" && req.method === "GET"){
         const un = await pool.query("SELECT COUNT(*) AS n FROM pmsgs m LEFT JOIN pm_read r ON r.user_id = m.to_id AND r.peer_id = m.from_id WHERE m.to_id = $1 AND (r.at IS NULL OR m.at > r.at)", [uid]);
@@ -395,11 +413,11 @@ function createApp(pool, cfg){
     if(path.startsWith("/api/shares")){
       if(isAth){ fail(req, res, 403, "reserve_praticien", "Réservé au praticien."); return; }
       if(path === "/api/shares" && req.method === "GET"){
-        const g = await pool.query("SELECT u.email FROM shares s JOIN users u ON u.id = s.grantee_id WHERE s.owner_id = $1 ORDER BY u.email", [uid]);
+        const g = await pool.query("SELECT u.email, u.display_name FROM shares s JOIN users u ON u.id = s.grantee_id WHERE s.owner_id = $1 ORDER BY u.email", [uid]);
         const rcv = me.role === "admin"
-          ? await pool.query("SELECT id, email FROM users WHERE role <> 'athlete' AND id <> $1 AND active = true ORDER BY email", [uid])
-          : await pool.query("SELECT u.id, u.email FROM shares s JOIN users u ON u.id = s.owner_id WHERE s.grantee_id = $1 AND u.active = true ORDER BY u.email", [uid]);
-        send(req, res, 200, { admin: me.role === "admin", granted: g.rows.map(function(r){ return { email: r.email }; }), received: rcv.rows.map(function(r){ return { ownerId: r.id, email: r.email }; }) }); return;
+          ? await pool.query("SELECT id, email, display_name FROM users WHERE role <> 'athlete' AND id <> $1 AND active = true ORDER BY COALESCE(NULLIF(display_name, ''), email)", [uid])
+          : await pool.query("SELECT u.id, u.email, u.display_name FROM shares s JOIN users u ON u.id = s.owner_id WHERE s.grantee_id = $1 AND u.active = true ORDER BY u.email", [uid]);
+        send(req, res, 200, { admin: me.role === "admin", granted: g.rows.map(function(r){ return { email: r.email, name: r.display_name || "" }; }), received: rcv.rows.map(function(r){ return { ownerId: r.id, email: r.email, name: r.display_name || "" }; }) }); return;
       }
       if((path === "/api/shares/grant" || path === "/api/shares/revoke") && req.method === "POST"){
         const b = await readBody(req), email = String(b.email || "").trim().toLowerCase();
