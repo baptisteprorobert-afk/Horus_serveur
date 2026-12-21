@@ -81,6 +81,14 @@ async function initDb(pool){
   await pool.query("CREATE TABLE IF NOT EXISTS rev_counter (id INTEGER PRIMARY KEY, v BIGINT NOT NULL)");
   const rc = await pool.query("SELECT COUNT(*) AS n FROM rev_counter");
   if(Number(rc.rows[0].n) === 0) await pool.query("INSERT INTO rev_counter (id, v) VALUES (1, 0)");
+  await pool.query("CREATE TABLE IF NOT EXISTS shares (owner_id INTEGER NOT NULL, grantee_id INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (owner_id, grantee_id))");
+  await pool.query("CREATE TABLE IF NOT EXISTS msgs (id SERIAL PRIMARY KEY, owner_id INTEGER NOT NULL, patient_id TEXT NOT NULL, side TEXT NOT NULL, name TEXT, text TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT, at TEXT NOT NULL)");
+  await pool.query("CREATE INDEX IF NOT EXISTS msgs_thread ON msgs (owner_id, patient_id, id)");
+  await pool.query("CREATE TABLE IF NOT EXISTS msg_read (owner_id INTEGER NOT NULL, patient_id TEXT NOT NULL, side TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (owner_id, patient_id, side))");
+  await pool.query("CREATE TABLE IF NOT EXISTS msg_seen (owner_id INTEGER NOT NULL, patient_id TEXT NOT NULL, day TEXT NOT NULL, at TEXT NOT NULL, name TEXT, PRIMARY KEY (owner_id, patient_id, day))");
+  await pool.query("CREATE TABLE IF NOT EXISTS pmsgs (id SERIAL PRIMARY KEY, from_id INTEGER NOT NULL, to_id INTEGER NOT NULL, name TEXT, text TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT, at TEXT NOT NULL)");
+  await pool.query("CREATE INDEX IF NOT EXISTS pmsgs_pair ON pmsgs (from_id, to_id, id)");
+  await pool.query("CREATE TABLE IF NOT EXISTS pm_read (user_id INTEGER NOT NULL, peer_id INTEGER NOT NULL, at TEXT NOT NULL, PRIMARY KEY (user_id, peer_id))");
   await pool.query("CREATE TABLE IF NOT EXISTS audit (id SERIAL PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL, email TEXT, ip TEXT, ok BOOLEAN NOT NULL)");
 }
 
@@ -279,6 +287,143 @@ function createApp(pool, cfg){
       if(!isAth){ fail(req, res, 403, "reserve_athlete", "Réservé aux comptes athlète."); return; }
       const ur = await pool.query("SELECT token_ver FROM users WHERE id = $1", [uid]);
       send(req, res, 200, { token: newToken({ id: uid, token_ver: ur.rows[0].token_ver }, ATH_TOKEN_MS) }); return;
+    }
+    // ----- messagerie praticien <-> athlète, et « vu par le praticien » -----
+    if(path.startsWith("/api/msg")){
+      const side = isAth ? "a" : "k";
+      let owner, pid;
+      if(isAth){ owner = me.owner; pid = me.patient; }
+      else {
+        owner = uid; pid = String(url.searchParams.get("patient") || "");
+        if(req.method === "POST" && !pid){ const bb = await readBody(req); req.__b = bb; pid = String(bb.patient || ""); }
+      }
+      const body = async function(){ return req.__b || (req.__b = await readBody(req)); };
+      if(path === "/api/msg/unread" && req.method === "GET"){
+        const rows = await pool.query("SELECT m.patient_id AS p, COUNT(*) AS n FROM msgs m LEFT JOIN msg_read r ON r.owner_id = m.owner_id AND r.patient_id = m.patient_id AND r.side = $2 WHERE m.owner_id = $1 AND m.side <> $2 AND (r.at IS NULL OR m.at > r.at) " + (isAth ? "AND m.patient_id = $3 " : "") + "GROUP BY m.patient_id", isAth ? [owner, side, pid] : [owner, side]);
+        const o = {}; rows.rows.forEach(function(r){ o[r.p] = Number(r.n); });
+        send(req, res, 200, { unread: o }); return;
+      }
+      if(!owner || !ID_RE.test(pid || "")){ fail(req, res, 400, "patient_invalide", "Fiche patient invalide."); return; }
+      if(!isAth){
+        const pd = await pool.query("SELECT 1 FROM docs WHERE user_id = $1 AND c = 'patients' AND id = $2 AND deleted = false", [owner, pid]);
+        if(!pd.rows.length){ fail(req, res, 404, "patient_introuvable", "Cette fiche n'est pas encore sur le serveur : synchronise d'abord ton app."); return; }
+      }
+      if(path === "/api/msg" && req.method === "GET"){
+        const since = Math.max(0, parseInt(url.searchParams.get("since")) || 0);
+        const r = since > 0
+          ? await pool.query("SELECT id, side, name, text, kind, payload, at FROM msgs WHERE owner_id = $1 AND patient_id = $2 AND id > $3 ORDER BY id ASC LIMIT 200", [owner, pid, since])
+          : await pool.query("SELECT * FROM (SELECT id, side, name, text, kind, payload, at FROM msgs WHERE owner_id = $1 AND patient_id = $2 ORDER BY id DESC LIMIT 100) t ORDER BY id ASC", [owner, pid]);
+        const other = await pool.query("SELECT at FROM msg_read WHERE owner_id = $1 AND patient_id = $2 AND side = $3", [owner, pid, isAth ? "k" : "a"]);
+        const sn = await pool.query("SELECT day, at, name FROM msg_seen WHERE owner_id = $1 AND patient_id = $2 ORDER BY day DESC LIMIT 120", [owner, pid]);
+        send(req, res, 200, { me: side, msgs: r.rows.map(function(m){ let p = null; try{ p = m.payload ? JSON.parse(m.payload) : null; }catch(e){} return { id: m.id, from: m.side, name: m.name || "", text: m.text, kind: m.kind, payload: p, at: m.at }; }), readOther: other.rows[0] ? other.rows[0].at : "", seen: sn.rows.map(function(x){ return { day: x.day, at: x.at, name: x.name || "" }; }) }); return;
+      }
+      if(path === "/api/msg" && req.method === "POST"){
+        const b = await body(), kind = ["text", "rdv", "exo"].indexOf(b.kind) !== -1 ? b.kind : "text";
+        const text = typeof b.text === "string" ? b.text.trim().slice(0, 2000) : "";
+        if(kind === "text" && !text){ fail(req, res, 400, "vide", "Message vide."); return; }
+        let payload = null;
+        if(kind !== "text"){ try{ payload = JSON.stringify(b.payload || {}); }catch(e){ payload = "{}"; } if(payload.length > 150000){ fail(req, res, 413, "trop_gros", "Pièce jointe trop volumineuse."); return; } }
+        if(isAth && kind !== "text"){ fail(req, res, 403, "reserve_praticien", "Réservé au praticien."); return; }
+        const hour = new Date(Date.now() - 3600 * 1000).toISOString();
+        const cn = await pool.query("SELECT COUNT(*) AS n FROM msgs WHERE owner_id = $1 AND patient_id = $2 AND side = $3 AND at > $4", [owner, pid, side, hour]);
+        if(Number(cn.rows[0].n) >= 120){ fail(req, res, 429, "trop_de_messages", "Trop de messages : réessaie plus tard."); return; }
+        const at = new Date().toISOString();
+        const ins = await pool.query("INSERT INTO msgs (owner_id, patient_id, side, name, text, kind, payload, at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id", [owner, pid, side, String(b.name || "").slice(0, 60), text, kind, payload, at]);
+        send(req, res, 200, { ok: true, id: ins.rows[0].id, at: at }); return;
+      }
+      if(path === "/api/msg/read" && req.method === "POST"){
+        await pool.query("INSERT INTO msg_read (owner_id, patient_id, side, at) VALUES ($1, $2, $3, $4) ON CONFLICT (owner_id, patient_id, side) DO UPDATE SET at = EXCLUDED.at", [owner, pid, side, new Date().toISOString()]);
+        send(req, res, 200, { ok: true }); return;
+      }
+      if(path === "/api/msg/seen" && req.method === "POST"){
+        if(isAth){ fail(req, res, 403, "reserve_praticien", "Réservé au praticien."); return; }
+        const b = await body(), day = String(b.day || "");
+        if(!/^\d{4}-\d{2}-\d{2}$/.test(day)){ fail(req, res, 400, "date_invalide", "Date invalide."); return; }
+        if(b.off) await pool.query("DELETE FROM msg_seen WHERE owner_id = $1 AND patient_id = $2 AND day = $3", [owner, pid, day]);
+        else await pool.query("INSERT INTO msg_seen (owner_id, patient_id, day, at, name) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (owner_id, patient_id, day) DO UPDATE SET at = EXCLUDED.at, name = EXCLUDED.name", [owner, pid, day, new Date().toISOString(), String(b.name || "").slice(0, 60)]);
+        send(req, res, 200, { ok: true }); return;
+      }
+      fail(req, res, 404, "introuvable", "Adresse inconnue."); return;
+    }
+
+    // ----- messagerie entre praticiens -----
+    if(path.startsWith("/api/pm")){
+      if(isAth){ fail(req, res, 403, "reserve_praticien", "Réservé au praticien."); return; }
+      if(path === "/api/pm/list" && req.method === "GET"){
+        const us = await pool.query("SELECT id, email FROM users WHERE role <> 'athlete' AND active = true AND id <> $1 ORDER BY email", [uid]);
+        const un = await pool.query("SELECT m.from_id AS f, COUNT(*) AS n, MAX(m.at) AS last FROM pmsgs m LEFT JOIN pm_read r ON r.user_id = m.to_id AND r.peer_id = m.from_id WHERE m.to_id = $1 AND (r.at IS NULL OR m.at > r.at) GROUP BY m.from_id", [uid]);
+        const lt = await pool.query("SELECT CASE WHEN from_id = $1 THEN to_id ELSE from_id END AS p, MAX(at) AS last FROM pmsgs WHERE from_id = $1 OR to_id = $1 GROUP BY 1", [uid]);
+        const u = {}, l = {}; un.rows.forEach(function(r){ u[r.f] = Number(r.n); }); lt.rows.forEach(function(r){ l[r.p] = r.last; });
+        send(req, res, 200, { contacts: us.rows.map(function(x){ return { id: x.id, email: x.email, unread: u[x.id] || 0, last: l[x.id] || "" }; }) }); return;
+      }
+      if(path === "/api/pm/unread" && req.method === "GET"){
+        const un = await pool.query("SELECT COUNT(*) AS n FROM pmsgs m LEFT JOIN pm_read r ON r.user_id = m.to_id AND r.peer_id = m.from_id WHERE m.to_id = $1 AND (r.at IS NULL OR m.at > r.at)", [uid]);
+        send(req, res, 200, { total: Number(un.rows[0].n) }); return;
+      }
+      let b = {}, peer = parseInt(url.searchParams.get("with")) || 0;
+      if(req.method === "POST"){ b = await readBody(req); peer = parseInt(b.with) || 0; }
+      const pr = peer && peer !== uid ? await pool.query("SELECT id FROM users WHERE id = $1 AND role <> 'athlete' AND active = true", [peer]) : { rows: [] };
+      if(!pr.rows.length){ fail(req, res, 404, "introuvable", "Praticien introuvable."); return; }
+      if(path === "/api/pm" && req.method === "GET"){
+        const since = Math.max(0, parseInt(url.searchParams.get("since")) || 0);
+        const q = "(from_id = $1 AND to_id = $2) OR (from_id = $2 AND to_id = $1)";
+        const r = since > 0
+          ? await pool.query("SELECT id, from_id, name, text, kind, payload, at FROM pmsgs WHERE (" + q + ") AND id > $3 ORDER BY id ASC LIMIT 200", [uid, peer, since])
+          : await pool.query("SELECT * FROM (SELECT id, from_id, name, text, kind, payload, at FROM pmsgs WHERE " + q + " ORDER BY id DESC LIMIT 100) t ORDER BY id ASC", [uid, peer]);
+        const rd = await pool.query("SELECT at FROM pm_read WHERE user_id = $1 AND peer_id = $2", [peer, uid]);
+        send(req, res, 200, { msgs: r.rows.map(function(m){ let p = null; try{ p = m.payload ? JSON.parse(m.payload) : null; }catch(e){} return { id: m.id, from: m.from_id === uid ? "me" : "peer", name: m.name || "", text: m.text, kind: m.kind, payload: p, at: m.at }; }), readOther: rd.rows[0] ? rd.rows[0].at : "" }); return;
+      }
+      if(path === "/api/pm" && req.method === "POST"){
+        const kind = ["text", "exo"].indexOf(b.kind) !== -1 ? b.kind : "text", text = typeof b.text === "string" ? b.text.trim().slice(0, 2000) : "";
+        if(kind === "text" && !text){ fail(req, res, 400, "vide", "Message vide."); return; }
+        let payload = null; if(kind === "exo"){ try{ payload = JSON.stringify(b.payload || {}); }catch(e){ payload = "{}"; } if(payload.length > 150000){ fail(req, res, 413, "trop_gros", "Pièce jointe trop volumineuse."); return; } }
+        const hour = new Date(Date.now() - 3600 * 1000).toISOString();
+        const cn = await pool.query("SELECT COUNT(*) AS n FROM pmsgs WHERE from_id = $1 AND at > $2", [uid, hour]);
+        if(Number(cn.rows[0].n) >= 200){ fail(req, res, 429, "trop_de_messages", "Trop de messages : réessaie plus tard."); return; }
+        const at = new Date().toISOString();
+        const ins = await pool.query("INSERT INTO pmsgs (from_id, to_id, name, text, kind, payload, at) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id", [uid, peer, String(b.name || "").slice(0, 60), text, kind, payload, at]);
+        send(req, res, 200, { ok: true, id: ins.rows[0].id, at: at }); return;
+      }
+      if(path === "/api/pm/read" && req.method === "POST"){
+        await pool.query("INSERT INTO pm_read (user_id, peer_id, at) VALUES ($1, $2, $3) ON CONFLICT (user_id, peer_id) DO UPDATE SET at = EXCLUDED.at", [uid, peer, new Date().toISOString()]);
+        send(req, res, 200, { ok: true }); return;
+      }
+      fail(req, res, 404, "introuvable", "Adresse inconnue."); return;
+    }
+
+    // ----- partage de la banque d'exercices entre praticiens (lecture seule pour le destinataire) -----
+    if(path.startsWith("/api/shares")){
+      if(isAth){ fail(req, res, 403, "reserve_praticien", "Réservé au praticien."); return; }
+      if(path === "/api/shares" && req.method === "GET"){
+        const g = await pool.query("SELECT u.email FROM shares s JOIN users u ON u.id = s.grantee_id WHERE s.owner_id = $1 ORDER BY u.email", [uid]);
+        const rcv = me.role === "admin"
+          ? await pool.query("SELECT id, email FROM users WHERE role <> 'athlete' AND id <> $1 AND active = true ORDER BY email", [uid])
+          : await pool.query("SELECT u.id, u.email FROM shares s JOIN users u ON u.id = s.owner_id WHERE s.grantee_id = $1 AND u.active = true ORDER BY u.email", [uid]);
+        send(req, res, 200, { admin: me.role === "admin", granted: g.rows.map(function(r){ return { email: r.email }; }), received: rcv.rows.map(function(r){ return { ownerId: r.id, email: r.email }; }) }); return;
+      }
+      if((path === "/api/shares/grant" || path === "/api/shares/revoke") && req.method === "POST"){
+        const b = await readBody(req), email = String(b.email || "").trim().toLowerCase();
+        const tr = await pool.query("SELECT id, role, active FROM users WHERE email = $1", [email]);
+        const t = tr.rows[0];
+        if(!t || t.role === "athlete" || t.id === uid){ fail(req, res, 404, "introuvable", "Aucun praticien avec cet e-mail."); return; }
+        if(path === "/api/shares/grant"){
+          if(!t.active){ fail(req, res, 404, "introuvable", "Aucun praticien avec cet e-mail."); return; }
+          await pool.query("INSERT INTO shares (owner_id, grantee_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [uid, t.id, new Date().toISOString()]);
+          await audit("share:grant", email, ip, true);
+        } else {
+          await pool.query("DELETE FROM shares WHERE owner_id = $1 AND grantee_id = $2", [uid, t.id]);
+          await audit("share:revoke", email, ip, true);
+        }
+        send(req, res, 200, { ok: true }); return;
+      }
+      if(path === "/api/shares/catalog" && req.method === "GET"){
+        const owner = parseInt(url.searchParams.get("owner")) || 0, offset = Math.max(0, parseInt(url.searchParams.get("offset")) || 0), limit = Math.min(40, Math.max(1, parseInt(url.searchParams.get("limit")) || 30));
+        const ok = me.role === "admin" ? await pool.query("SELECT 1 FROM users WHERE id = $1 AND role <> 'athlete'", [owner]) : await pool.query("SELECT 1 FROM shares WHERE owner_id = $1 AND grantee_id = $2", [owner, uid]);
+        if(!ok.rows.length){ fail(req, res, 403, "non_partage", "Cette banque n'est pas partagée avec toi."); return; }
+        const r = await pool.query("SELECT id, data, updated_at FROM docs WHERE user_id = $1 AND c = 'exerciseCatalog' AND deleted = false ORDER BY id ASC OFFSET $2 LIMIT $3", [owner, offset, limit + 1]);
+        send(req, res, 200, { items: r.rows.slice(0, limit).map(function(x){ return { id: x.id, data: x.data, updatedAt: x.updated_at }; }), more: r.rows.length > limit }); return;
+      }
+      fail(req, res, 404, "introuvable", "Adresse inconnue."); return;
     }
     // ----- accès athlète : gestion par le praticien (jamais par un athlète) -----
     if(path.startsWith("/api/athlete/")){
