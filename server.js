@@ -81,6 +81,9 @@ async function initDb(pool){
   await pool.query("CREATE TABLE IF NOT EXISTS rev_counter (id INTEGER PRIMARY KEY, v BIGINT NOT NULL)");
   const rc = await pool.query("SELECT COUNT(*) AS n FROM rev_counter");
   if(Number(rc.rows[0].n) === 0) await pool.query("INSERT INTO rev_counter (id, v) VALUES (1, 0)");
+  await pool.query("CREATE TABLE IF NOT EXISTS ath_log (id BIGSERIAL PRIMARY KEY, owner_id INTEGER NOT NULL, doc_id TEXT NOT NULL, data TEXT, deleted BOOLEAN NOT NULL DEFAULT false, updated_at TEXT NOT NULL, received_at TEXT NOT NULL, accepted BOOLEAN NOT NULL)");
+  await pool.query("CREATE INDEX IF NOT EXISTS ath_log_idx ON ath_log (owner_id, doc_id, id)");
+  await pool.query("DELETE FROM ath_log WHERE received_at < $1", [new Date(Date.now() - 180 * 86400000).toISOString()]).catch(function(){});
   await pool.query("CREATE TABLE IF NOT EXISTS shares (owner_id INTEGER NOT NULL, grantee_id INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (owner_id, grantee_id))");
   await pool.query("CREATE TABLE IF NOT EXISTS msgs (id SERIAL PRIMARY KEY, owner_id INTEGER NOT NULL, patient_id TEXT NOT NULL, side TEXT NOT NULL, name TEXT, text TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT, at TEXT NOT NULL)");
   await pool.query("CREATE INDEX IF NOT EXISTS msgs_thread ON msgs (owner_id, patient_id, id)");
@@ -465,6 +468,27 @@ function createApp(pool, cfg){
         const iv = await pool.query("SELECT id, email, payload, expires_at FROM invites WHERE kind = 'athlete' AND used = false AND created_by = $1 AND expires_at > $2 ORDER BY id ASC", [uid, new Date().toISOString()]);
         send(req, res, 200, { athletes: us.rows.map(function(u){ return { id: u.id, email: u.email, patientId: u.patient_id, active: !!u.active, createdAt: u.created_at, lastLogin: u.last_login, lastSeen: u.last_seen }; }), invites: iv.rows.map(function(i){ return { id: i.id, email: i.email, patientId: i.payload, expiresAt: i.expires_at }; }) }); return;
       }
+      if(path === "/api/athlete/recheck" && req.method === "POST"){
+        const b = await readBody(req), pid = String(b.patientId || "");
+        if(!ID_RE.test(pid)){ fail(req, res, 400, "patient_invalide", "Patient invalide."); return; }
+        const own = await pool.query("SELECT 1 FROM users WHERE owner_id = $1 AND patient_id = $2 LIMIT 1", [uid, pid]);
+        if(!own.rows.length){ fail(req, res, 404, "introuvable", "Aucun accès athlète pour ce patient."); return; }
+        const out = await (writeChain = writeChain.then(async function(){
+          const lg = await pool.query("SELECT DISTINCT ON (doc_id) doc_id, data, deleted, updated_at FROM ath_log WHERE owner_id = $1 AND doc_id LIKE $2 ORDER BY doc_id, updated_at DESC, id DESC", [uid, pid + "-%"]);
+          let checked = 0, restored = 0;
+          for(const l of lg.rows){
+            checked++;
+            const ex = await pool.query("SELECT updated_at FROM docs WHERE user_id = $1 AND c = 'athEntries' AND id = $2", [uid, l.doc_id]);
+            if(ex.rows.length && ex.rows[0].updated_at >= l.updated_at) continue;
+            const rev = await nextRev(), at = new Date().toISOString(), data = l.deleted ? null : l.data;
+            if(ex.rows.length) await pool.query("UPDATE docs SET data = $1, updated_at = $2, deleted = $3, rev = $4 WHERE user_id = $5 AND c = 'athEntries' AND id = $6", [data, at, !!l.deleted, rev, uid, l.doc_id]);
+            else await pool.query("INSERT INTO docs (user_id, c, id, data, updated_at, deleted, rev) VALUES ($1, 'athEntries', $2, $3, $4, $5, $6)", [uid, l.doc_id, data, at, !!l.deleted, rev]);
+            restored++;
+          }
+          return { checked: checked, restored: restored };
+        }).catch(function(e){ writeChain = Promise.resolve(); throw e; }));
+        send(req, res, 200, out); return;
+      }
       let ma = /^\/api\/athlete\/(\d+)\/(active|delete)$/.exec(path);
       if(ma && req.method === "POST"){
         const aid = parseInt(ma[1]), b = await readBody(req);
@@ -577,7 +601,10 @@ function createApp(pool, cfg){
           const accepted = [], rejected = [];
           for(const d of b.docs){
             const ex = await pool.query("SELECT updated_at FROM docs WHERE user_id = $1 AND c = $2 AND id = $3", [owner, d.c, d.id]);
-            if(ex.rows.length && !(d.updatedAt > ex.rows[0].updated_at)){ rejected.push({ c: d.c, id: d.id, reason: "plus_ancien" }); continue; }
+            const stale = ex.rows.length && !(d.updatedAt > ex.rows[0].updated_at);
+            /* filet de sécurité : toute saisie athlète reçue est archivée (même écartée), rien n'est jamais perdu */
+            try{ await pool.query("INSERT INTO ath_log (owner_id, doc_id, data, deleted, updated_at, received_at, accepted) VALUES ($1, $2, $3, $4, $5, $6, $7)", [owner, d.id, d.deleted ? null : JSON.stringify(d.data), !!d.deleted, d.updatedAt, new Date().toISOString(), !stale]); }catch(e){ console.error("ath_log", e.message); }
+            if(stale){ rejected.push({ c: d.c, id: d.id, reason: "plus_ancien" }); continue; }
             const rev = await nextRev(), data = d.deleted ? null : JSON.stringify(d.data);
             if(ex.rows.length) await pool.query("UPDATE docs SET data = $1, updated_at = $2, deleted = $3, rev = $4 WHERE user_id = $5 AND c = $6 AND id = $7", [data, d.updatedAt, !!d.deleted, rev, owner, d.c, d.id]);
             else await pool.query("INSERT INTO docs (user_id, c, id, data, updated_at, deleted, rev) VALUES ($1, $2, $3, $4, $5, $6, $7)", [owner, d.c, d.id, data, d.updatedAt, !!d.deleted, rev]);
